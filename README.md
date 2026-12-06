@@ -51,6 +51,14 @@ purposes, and you get the full benefits of T-Search.
 If you are using unsupported modules, there may be instances of MySQL-specific 
 SQL queries which will need to be made database-agnostic where possible.
 
-## Oireachtas Changes
+## About this branch (`merged-ss6`)
 
-This version includes a custom change in code/PostgreSQLConnector.php file which fixes a bug related to the code generating a WHERE clause like WHERE ().  This code change is referenced as fixWhereClause().
+An unofficial Silverstripe CMS 6 version of this module. The upstream module has no CMS 6 release yet. This branch combines:
+
+- [silverstripe/silverstripe-postgresql#153](https://github.com/silverstripe/silverstripe-postgresql/pull/153) (work in progress): index names and sort directions are recovered in `indexList()`, there is no `VACUUM` inside transactions, and a NULL enum default is handled.
+- The `oireachtas-ss6` branch of [Oireachtas/silverstripe-postgresql](https://github.com/Oireachtas/silverstripe-postgresql): it has the CMS 6 namespace moves (`SilverStripe\Model\List`), `getColumnNames()`, and index columns with a sort direction.
+- One more fix: `indexKey()` matches indexes by their original name, so repeat `dev/build` runs don't drop and recreate every index.
+
+Two changes from the Oireachtas branch are left out on purpose: `fixWhereClause()`, which rewrote the text of prepared SQL, and returning PHP `null` from `quoteString()`.
+
+It was tested on CMS 6.3 with PHP 8.3 and PostgreSQL 16. It is not an official release, so use it at your own risk.
