@@ -3,7 +3,9 @@
 namespace SilverStripe\PostgreSQL;
 
 use SilverStripe\ORM\Connect\DBConnector;
+use SilverStripe\ORM\DataObject;
 use ErrorException;
+use Throwable;
 
 /**
  * PostgreSQL connector class using the PostgreSQL specific api
@@ -217,16 +219,40 @@ class PostgreSQLConnector extends DBConnector
         }
 
         // Execute query
+        // The pg_send_* functions are used instead of pg_query()/pg_query_params() because only a
+        // result resource carries the error fields (SQLSTATE, constraint name) needed to tell which
+        // kind of error occurred. pg_get_result() blocks until the query completes.
         // Unfortunately error-suppression is required in order to handle sql errors elegantly.
         if (!empty($parameters)) {
-            $result = @pg_query_params($this->dbConn, $sql, $parameters);
+            $sent = @pg_send_query_params($this->dbConn, $sql, $parameters);
         } else {
-            $result = @pg_query($this->dbConn, $sql);
+            $sent = @pg_send_query($this->dbConn, $sql);
+        }
+        if (!$sent) {
+            $this->databaseError($this->getLastError(), $errorLevel, $sql, $parameters);
+            return null;
+        }
+
+        // A query string may contain several statements, each with its own result. As with
+        // pg_query(), keep the last one, but stop at the first error. All results must be read
+        // before the connection can be used again.
+        $result = null;
+        $errorResult = null;
+        while ($next = pg_get_result($this->dbConn)) {
+            if ($errorResult) {
+                continue;
+            }
+            $status = pg_result_status($next);
+            if ($status === PGSQL_FATAL_ERROR || $status === PGSQL_BAD_RESPONSE) {
+                $errorResult = $next;
+            } else {
+                $result = $next;
+            }
         }
 
         // Handle error
-        if (!$result) {
-            $this->databaseError($this->getLastError(), $errorLevel, $sql, $parameters);
+        if ($errorResult || !$result) {
+            $this->throwRelevantError($errorResult, $errorLevel, $sql, $parameters);
             return null;
         }
 
@@ -234,6 +260,76 @@ class PostgreSQLConnector extends DBConnector
         $this->lastQuery = $result;
         $this->lastRows = pg_affected_rows($result);
         return new PostgreSQLQuery($result);
+    }
+
+    /**
+     * Throw the most specific DatabaseException available for a failed query
+     *
+     * @param \PgSql\Result|null $errorResult
+     */
+    protected function throwRelevantError($errorResult, $errorLevel, $sql, $parameters)
+    {
+        $message = $errorResult ? pg_result_error($errorResult) : $this->getLastError();
+        $message = trim((string) $message);
+
+        // 23505 is unique_violation
+        // see https://www.postgresql.org/docs/current/errcodes-appendix.html
+        if ($errorResult && $errorLevel === E_USER_ERROR
+            && pg_result_error_field($errorResult, PGSQL_DIAG_SQLSTATE) === '23505'
+        ) {
+            $constraint = pg_result_error_field($errorResult, PGSQL_DIAG_CONSTRAINT_NAME) ?: null;
+            $table = pg_result_error_field($errorResult, PGSQL_DIAG_TABLE_NAME) ?: null;
+            $detail = (string) pg_result_error_field($errorResult, PGSQL_DIAG_MESSAGE_DETAIL);
+
+            // The detail reads like: Key ("Name", "Code")=(Name Value, Code Value) already exists.
+            $duplicatedValue = null;
+            if (preg_match('/\(.*?\)=\((?<val>.*)\)/s', $detail, $matches)) {
+                $duplicatedValue = $matches['val'];
+            }
+
+            $this->duplicateEntryError(
+                $message,
+                $this->resolveIndexName($table, $constraint),
+                $duplicatedValue,
+                $sql,
+                $parameters
+            );
+            return;
+        }
+
+        $this->databaseError($message, $errorLevel, $sql, $parameters);
+    }
+
+    /**
+     * Find the Silverstripe name of the index behind a postgres constraint
+     *
+     * Postgres index names are hashed from the table and index names (see
+     * PostgreSQLSchemaManager::buildPostgresIndexName()), so the original name is found by hashing
+     * each index name of the DataObject class for the table. The database can't be asked instead,
+     * because after an error inside a transaction postgres refuses all queries until rollback.
+     * Returns the constraint name unchanged if no index matches, e.g. for a primary key.
+     */
+    protected function resolveIndexName(?string $table, ?string $constraint): ?string
+    {
+        if (!$table || !$constraint) {
+            return $constraint;
+        }
+        try {
+            $schema = DataObject::getSchema();
+            $class = $schema->tableClass($table);
+            if (!$class) {
+                return $constraint;
+            }
+            foreach (array_keys($schema->databaseIndexes($class)) as $indexName) {
+                $hashed = substr('ix_' . md5("{$table}_{$indexName}"), 0, 63);
+                if ($hashed === $constraint) {
+                    return $indexName;
+                }
+            }
+        } catch (Throwable $e) {
+            // Fall through to the raw constraint name, which still gives a generic message
+        }
+        return $constraint;
     }
 
     public function query($sql, $errorLevel = E_USER_ERROR)
